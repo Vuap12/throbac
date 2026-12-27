@@ -290,9 +290,6 @@ pub fn load(path: &Path) -> Result<RgbaImage, String> {
 pub struct Opened {
     pub pixels: Arc<RgbaImage>,
     pub marks: Vec<Mark>,
-    /// The marks as opened, or as last kept (sent, or saved editable): closing asks first
-    /// while the marks differ from these, so Esc can't throw work away unasked.
-    kept: Vec<Mark>,
     pub name: Option<String>,
 }
 
