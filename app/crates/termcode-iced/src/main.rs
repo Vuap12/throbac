@@ -4678,7 +4678,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 let picked = save_file(job.title(), &job.first, job.filter());
                 // The snapshot this save writes, taken before the write consumes the job.
                 let kept = job.kept_marks();
-                Some(Message::AnnotateSaved(picked.and_then(|p| p.map(|p| job.write(p)).transpose()), kept)))
+                Some(Message::AnnotateSaved(picked.and_then(|p| p.map(|p| job.write(p)).transpose()), kept))
             });
         }
         Message::AnnotateSaved(r, kept) => {
