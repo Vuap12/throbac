@@ -800,7 +800,7 @@ pub enum Message {
     AnnotateLoaded(PathBuf, Option<String>, String, Option<u64>, Result<annotate::Opened, String>),
     AnnotateSent(u64, Result<annotate::Sent, String>),
     AnnotateText(u64, String),
-    AnnotateSaved(Result<Option<PathBuf>, String>),
+    AnnotateSaved(Result<Option<PathBuf>, String>, Option<(PathBuf, Vec<annotate::Mark>)>),
     /// Split the shown tab (`true`: below, else beside it), or turn its split that way; close
     /// tab `id`'s split; Ctrl+\ opens one beside, or closes the one there.
     Split(bool),
@@ -927,6 +927,8 @@ pub enum Confirm {
     GuardStop(u64),
     /// Adding throbac's MCP server to Claude Code.
     McpAdd,
+    /// Closing the annotator with marks that haven't been kept.
+    DiscardMarks,
 }
 
 /// Update throbac's state: not checked yet, up to date, the check failed (why), newer commits,
@@ -2921,6 +2923,33 @@ fn repo_task(cwd: PathBuf, menu: bool) -> Task<Message> {
     Task::perform(rx, move |info| Message::Repo(cwd.clone(), info.ok().flatten().map(Box::new), menu))
 }
 
+/// What Esc / × does to the annotator: with the discard confirm open it cancels that (the
+/// viewer stays), unsaved marks ask first, anything else closes at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnotClose {
+    CancelConfirm,
+    Ask,
+    Close,
+}
+
+fn annot_close(asking: bool, unsaved: bool) -> AnnotClose {
+    if asking {
+        AnnotClose::CancelConfirm
+    } else if unsaved {
+        AnnotClose::Ask
+    } else {
+        AnnotClose::Close
+    }
+}
+
+fn close_annotator(app: &mut App) {
+    match annot_close(app.confirm == Some(Confirm::DiscardMarks), app.annot.as_ref().is_some_and(|a| a.unsaved())) {
+        AnnotClose::CancelConfirm => app.confirm = None,
+        AnnotClose::Ask => app.confirm = Some(Confirm::DiscardMarks),
+        AnnotClose::Close => app.annot = None,
+    }
+}
+
 /// `update`, then focus the chat input when a chat tab comes on screen.
 fn update_and_focus(app: &mut App, message: Message) -> Task<Message> {
     let before = app.shown;
@@ -4624,7 +4653,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             Err(e) => return app.toasts.push(format!("Can't open {name}"), e, true),
         },
-        Message::Annotate(annotate::Msg::Close) => app.annot = None,
+        Message::Annotate(annotate::Msg::Close) => close_annotator(app),
         // To the tab the image came from, else the shown one, when it's a Claude tab in either
         // view; the tab is resolved again when the files are ready.
         Message::Annotate(annotate::Msg::Send) => {
@@ -4647,12 +4676,22 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let job = a.save_job(kind, &modal::home());
             return off_thread(move || {
                 let picked = save_file(job.title(), &job.first, job.filter());
-                Some(Message::AnnotateSaved(picked.and_then(|p| p.map(|p| job.write(p)).transpose())))
+                // The snapshot this save writes, taken before the write consumes the job.
+                let kept = job.kept_marks();
+                Some(Message::AnnotateSaved(picked.and_then(|p| p.map(|p| job.write(p)).transpose()), kept))
             });
         }
-        Message::AnnotateSaved(r) => {
+        Message::AnnotateSaved(r, kept) => {
             if let Some(a) = app.annot.as_mut() {
                 a.saving = false;
+                // Only a written editable copy keeps the marks; a cancelled dialog, a failed
+                // write and a PNG (no notes in it) leave them unsaved.
+                if matches!(r, Ok(Some(_)))
+                    && let Some((source, marks)) = kept
+                    && a.path == source
+                {
+                    a.mark_kept(marks);
+                }
             }
             match r {
                 Ok(Some(path)) => return app.toasts.push("Saved", path.display().to_string(), false),
@@ -5075,7 +5114,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             return iced::widget::operation::focus(terminal::TERM_ID);
         }
         Message::Escape if app.goto.is_some() => return goto::close(app),
-        Message::Escape if app.annot.is_some() => app.annot = None,
+        Message::Escape if app.annot.is_some() => close_annotator(app),
         Message::Escape if app.whatsnew.is_some() => return update(app, Message::WhatsNew(whatsnew::Msg::Close)),
         Message::WhatsNewOpen => {
             app.overlay = None;
@@ -5468,6 +5507,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 memguard::stop_tab(app, id);
                 return app.toasts.push(format!("Stopped {name}"), "The tab stays. Press Enter in it to start it again.", false);
             }
+            Some(Confirm::DiscardMarks) => app.annot = None,
             None => {}
         },
         Message::ShowTab(ws, i) => {
@@ -5828,7 +5868,7 @@ fn how(t: &workspace::Tab) -> String {
 fn view(app: &App) -> Element<'_, Message> {
     let mut layers = iced::widget::Stack::new().push(column![screen(app), status_line(app)]);
     // While Resources shows, its question and menus go over it (below).
-    if let Some(c) = app.confirm.filter(|_| !app.resources_open && app.settings.is_none()) {
+    if let Some(c) = app.confirm.filter(|c| *c != Confirm::DiscardMarks && !app.resources_open && app.settings.is_none()) {
         layers = layers.push(confirm_dialog(app, c));
     }
     if let Some(f) = &app.new_ws {
@@ -5881,14 +5921,14 @@ fn view(app: &App) -> Element<'_, Message> {
     if let Some(p) = &app.settings {
         layers = layers.push(settings_ctx(app, |ctx| p.view(ctx)).map(Message::Settings));
         // A question asked from Settings (adding the MCP server) goes over it.
-        if let Some(c) = app.confirm.filter(|_| !app.resources_open) {
+        if let Some(c) = app.confirm.filter(|c| *c != Confirm::DiscardMarks && !app.resources_open) {
             layers = layers.push(confirm_dialog(app, c));
         }
     }
     // Its row and header menus and its Stop… question open over it.
     if app.resources_open {
         layers = layers.push(resources::view(app));
-        if let Some(c) = app.confirm {
+        if let Some(c) = app.confirm.filter(|c| *c != Confirm::DiscardMarks) {
             layers = layers.push(confirm_dialog(app, c));
         }
         if let Some(m) = &app.overlay {
@@ -5923,6 +5963,10 @@ fn view(app: &App) -> Element<'_, Message> {
     }
     if let Some(a) = &app.annot {
         layers = layers.push(annotate::view(a));
+    }
+    // Over the annotator, which is opaque and would hide the usual confirm layer.
+    if app.confirm == Some(Confirm::DiscardMarks) {
+        layers = layers.push(confirm_dialog(app, Confirm::DiscardMarks));
     }
     if let Some(w) = &app.whatsnew {
         layers = layers.push(w.view(app.win(), w.target().and_then(|t| spot_rect(app, t))));
@@ -8233,6 +8277,11 @@ fn confirm_dialog(app: &App, c: Confirm) -> Element<'_, Message> {
                 "Close tab",
             )
         }
+        Confirm::DiscardMarks => (
+            "Discard your marks?".to_owned(),
+            "These marks and notes haven't been sent or saved editable. Closing throws them away.".to_owned(),
+            "Discard",
+        ),
         Confirm::TerminateAll => {
             let n = app.tabs.len();
             let ws = app.store.workspaces.iter().filter(|w| w.tabs.iter().any(|t| app.running(t.id))).count();
@@ -10510,5 +10559,15 @@ mod tests {
         assert_eq!(foreground_group("garbage"), None);
         // No terminal (tpgid -1): nothing in the foreground.
         assert_eq!(foreground_group("7 (sh) S 1 7 7 0 -1 0"), None);
+    }
+
+    /// Esc / × on the annotator: unsaved marks ask, a confirm already open takes the Esc.
+    #[test]
+    fn annotator_close_asks_first() {
+        use super::{AnnotClose, annot_close};
+        assert_eq!(annot_close(false, false), AnnotClose::Close);
+        assert_eq!(annot_close(false, true), AnnotClose::Ask, "dirty marks: ask before discarding");
+        assert_eq!(annot_close(true, true), AnnotClose::CancelConfirm, "Esc cancels the confirm, not the viewer");
+        assert_eq!(annot_close(true, false), AnnotClose::CancelConfirm);
     }
 }

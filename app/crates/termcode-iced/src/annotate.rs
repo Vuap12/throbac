@@ -215,6 +215,9 @@ pub struct Annotator {
     pixels: Arc<RgbaImage>,
     handle: iced::widget::image::Handle,
     pub marks: Vec<Mark>,
+    /// The marks as opened, or as last kept (sent, or saved editable): closing asks first
+    /// while the marks differ from these, so Esc can't throw work away unasked.
+    kept: Vec<Mark>,
     hist: Vec<Vec<Mark>>,
     tool: Tool,
     colour: Colour,
@@ -483,6 +486,7 @@ impl Annotator {
         let pixels = opened.pixels;
         let handle = iced::widget::image::Handle::from_rgba(pixels.width(), pixels.height(), pixels.as_raw().clone());
         let name = opened.name.unwrap_or(name);
+        let marks = opened.marks;
         let centre = (pixels.width() as f32 / 2.0, pixels.height() as f32 / 2.0);
         Annotator {
             path,
@@ -491,7 +495,8 @@ impl Annotator {
             tab,
             pixels,
             handle,
-            marks: opened.marks,
+            kept: marks.clone(),
+            marks,
             hist: Vec::new(),
             tool: Tool::Rect,
             colour: Colour::Red,
@@ -515,6 +520,17 @@ impl Annotator {
     /// The zoom as a percentage of the image's own pixels.
     pub fn percent(&self) -> u32 {
         (self.scale_in(self.stage) * 100.0).round() as u32
+    }
+
+    /// Marks or notes changed since they were last kept (undoing back to them is not unsaved).
+    pub fn unsaved(&self) -> bool {
+        self.marks != self.kept
+    }
+
+    /// `marks` are kept now (the snapshot a save actually wrote, which may lag edits made
+    /// while its dialog was open).
+    pub fn mark_kept(&mut self, marks: Vec<Mark>) {
+        self.kept = marks;
     }
 
     /// `centre` moved so the image covers the stage where it's bigger than it, and is centred
@@ -707,6 +723,13 @@ pub struct SaveJob {
 }
 
 impl SaveJob {
+    /// What this save keeps, for the baseline once it's written: an editable copy holds the
+    /// notes, a PNG doesn't, so only the editable save counts as kept. The source says which
+    /// viewer it belongs to, in case another image opened while the dialog was up.
+    pub fn kept_marks(&self) -> Option<(PathBuf, Vec<Mark>)> {
+        (self.kind == Save::Editable).then(|| (self.source.clone(), self.marks.clone()))
+    }
+
     pub fn title(&self) -> &'static str {
         match self.kind {
             Save::Editable => "Save a copy you can edit again",
@@ -1518,5 +1541,35 @@ mod tests {
             message_text("Image #3", "Image #4", &lines[..1]).unwrap(),
             "Image #3 is my marked-up copy of Image #4.\n① red rectangle, center (x 1–2, y 3–4): bigger"
         );
+    }
+
+    /// Unsaved is measured against the marks as opened / last kept, notes included.
+    #[test]
+    fn unsaved_marks() {
+        let mut loaded = mark(Tool::Rect, vec![(10.0, 10.0), (60.0, 40.0)]);
+        loaded.note = "bigger".into();
+        let mut a = Annotator::new(
+            "x.png".into(),
+            "x".into(),
+            None,
+            None,
+            Opened { pixels: Arc::new(RgbaImage::new(400, 300)), marks: vec![loaded], name: None },
+        );
+        assert!(!a.unsaved(), "loaded marks unchanged");
+        a.update(Msg::Note(0, "smaller".into()));
+        assert!(a.unsaved(), "a note edit");
+        a.mark_kept(a.marks.clone());
+        assert!(!a.unsaved(), "kept again");
+        // Drawing, then undoing back to the baseline.
+        a.update(Msg::Press((100.0, 100.0)));
+        a.update(Msg::Drag((160.0, 140.0)));
+        a.update(Msg::Release);
+        assert!(a.unsaved());
+        a.update(Msg::Undo);
+        assert!(!a.unsaved(), "undone back to the baseline");
+        // Deleting a kept mark is unsaved too.
+        a.update(Msg::Pick(0));
+        a.update(Msg::Delete);
+        assert!(a.unsaved());
     }
 }
