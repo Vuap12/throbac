@@ -35,6 +35,8 @@ pub struct Ctx {
     pub keys: bool,
     /// `editor` from config.toml (None: the first found).
     pub editor: Option<Editor>,
+    /// The note shown is marked as private.
+    pub private: bool,
 }
 
 /// What the app must do.
@@ -59,6 +61,10 @@ pub enum Effect {
     NoteTitle {
         id: String,
         title: String,
+    },
+    /// Mark the note as private, or undo that.
+    NotePrivate {
+        id: String,
     },
     /// A note was saved into the project: that file is the note now.
     NoteMoved {
@@ -95,6 +101,8 @@ struct NoteMode {
     folder: PathBuf,
     /// The text is throbac's copy (not yet saved into a project).
     own: bool,
+    /// Its text looks like it holds a key or token.
+    secret: bool,
     /// Why the last save failed, until one works.
     error: Option<String>,
     /// The name box, and why that name can't be used.
@@ -152,6 +160,8 @@ pub enum MdMsg {
     SaveName(String),
     SaveToGo,
     SaveAnyway,
+    /// Mark the note as private, or undo that.
+    Private,
 }
 
 impl MdPanel {
@@ -179,7 +189,17 @@ impl MdPanel {
         if p.doc.text.trim().is_empty() {
             p.mode = Mode::Edit;
         }
-        p.note = Some(NoteMode { id, title: notes::title(&p.doc.text), folder, own, error: None, name: String::new(), name_error: None });
+        let secret = notes::secret(&p.doc.text).is_some();
+        p.note = Some(NoteMode {
+            id,
+            title: notes::title(&p.doc.text),
+            folder,
+            own,
+            secret,
+            error: None,
+            name: String::new(),
+            name_error: None,
+        });
         Ok(p)
     }
 
@@ -212,7 +232,8 @@ impl MdPanel {
                 self.editor.perform(a);
                 if edit {
                     self.doc.text = editor_text(&self.editor, &self.doc.text);
-                    if self.note.is_some() {
+                    if let Some(n) = &mut self.note {
+                        n.secret = notes::secret(&self.doc.text).is_some();
                         return self.save(false, false);
                     }
                 }
@@ -238,6 +259,11 @@ impl MdPanel {
                 None => return self.save_to_project(),
             },
             MdMsg::SaveAnyway => return self.save_to_project(),
+            MdMsg::Private => {
+                if let Some(n) = &self.note {
+                    return Effect::NotePrivate { id: n.id.clone() };
+                }
+            }
             MdMsg::Menu => self.menu = !self.menu,
             MdMsg::Reveal => return Effect::Open(open::Action::Reveal(self.doc.path.clone())),
             MdMsg::OpenEditor => return Effect::Open(open::Action::Editor(self.doc.path.clone(), 1)),
@@ -417,7 +443,17 @@ impl MdPanel {
             container(r).padding(Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 18.0 }).width(Length::Fill).into()
         })
         .height(Length::Shrink);
-        let chrome: Element<'a, Message> = Element::from(column![head, hrule()]).map(wrap);
+        // Until it's marked: a note with a key in it is easy to forget about.
+        let warn = self.note.as_ref().filter(|n| n.secret && !ctx.private).map(|_| {
+            let words = row![
+                crate::icons::icon(Icon::Unlocked, 14.0, p().warn),
+                text("Looks like a secret. Mark as private?").size(12).font(UI_FONT).color(p().text).width(Length::Fill),
+                plain("Mark as private", MdMsg::Private),
+            ];
+            let words = words.spacing(8).align_y(Alignment::Center).padding(Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 18.0 });
+            Element::from(column![words, hrule()])
+        });
+        let chrome: Element<'a, Message> = Element::from(column![head, hrule()].push(warn)).map(wrap);
         let menu = self.menu.then(|| {
             // What the header folded, first.
             let fold = self.fold.get();
@@ -433,6 +469,7 @@ impl MdPanel {
             }
             let items = if note {
                 items
+                    .push(menu_row(if ctx.private { "✔ Private" } else { "Mark as private" }.into(), Some(MdMsg::Private)))
                     .push(menu_row("Save to project…".into(), Some(MdMsg::SaveTo)))
                     .push(menu_row("Show in file manager".into(), Some(MdMsg::Reveal)))
                     .push(menu_row(format!("Open in {editor_name}"), Some(MdMsg::OpenEditor)))

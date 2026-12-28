@@ -243,7 +243,9 @@ jobs:
             gh release edit "$v" --title "throbac $TERMCODE_VERSION" --notes "$notes"
             gh release upload "$v" "${files[@]}" dist/latest.json --clobber
           else
-            gh release create "$v" --draft --title "throbac $TERMCODE_VERSION" --notes "$notes"
+            # --target: this checkout can have the tag already (a build run again), and without it gh
+            # stops because the releases repo doesn't.
+            gh release create "$v" --target main --draft --title "throbac $TERMCODE_VERSION" --notes "$notes"
             gh release upload "$v" "${files[@]}" dist/latest.json --clobber
             gh release edit "$v" --draft=false --latest
           fi

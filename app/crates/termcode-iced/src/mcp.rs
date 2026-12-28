@@ -1,7 +1,13 @@
 //! throbac's MCP server: `throbac --mcp`, which Claude Code starts as a stdio MCP server once
 //! the user has added it. Like `--hook` (relay.rs) it is a small mode of the same binary with no
-//! window and no listening port. It is read-only and needs no running throbac: it reads throbac's own files (workspaces, notes,
-//! pins, assets) to answer "where is this note?", "which workspace has this asset?".
+//! window and no listening port. Finding things needs no running throbac: it reads throbac's own
+//! files (workspaces, notes, pins, assets, settings) to answer "where is this note?", "which
+//! workspace has this asset?". Changing things goes through the running app (control.rs).
+//!
+//! What may hold a secret stays out of its answers: notes marked private, notes and pins with a
+//! key or token in them, files like `.env`, links with a token. It only says how many there are,
+//! and the same number whatever was searched for (a count that followed the search would let
+//! them be guessed word by word).
 //!
 //! The protocol is MCP's stdio transport with the `initialize` handshake (spec 2025-11-25): one JSON-RPC message per line,
 //! `initialize`, then `tools/list` and `tools/call`. A newer client's `server/discover` probe
@@ -10,7 +16,11 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use termcode_chat::notes::{secret, secret_file, secret_link};
+use termcode_chat::settings as config;
 use termcode_chat::sidebar::{self, Asset, AssetKind, Note, Pin, Source};
+
+use crate::{control, modal, relay};
 
 /// The argument that starts the server instead of the app.
 pub const FLAG: &str = "--mcp";
@@ -62,9 +72,17 @@ const NOTE_MAX: u64 = 256 * 1024;
 /// Results per search, at most.
 const HITS: usize = 30;
 
+const INSTRUCTIONS: &str = "throbac is the desktop app the user runs Claude Code in. Find things in it: workspaces, tabs, notes, pins, assets. \
+Change things in it when the user asks: some settings, a workspace's profile, sound and auto-continue, and which workspace or tab is on screen. \
+Each change happens at once and shows the user a short notice; it needs throbac running. \
+Private notes, and whatever looks like a key or token, are only counted: don't look for them on disk, ask the user.";
+
 /// Serves stdin until it closes.
 pub fn run() -> ! {
-    let data = crate::log::dir().unwrap_or_else(std::env::temp_dir);
+    let Some(data) = crate::log::dir() else {
+        eprintln!("throbac: no folder for its data (is HOME set?)");
+        std::process::exit(1);
+    };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -99,7 +117,7 @@ pub fn handle(msg: &Value, data: &Path) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "throbac", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "throbac's workspaces, notes, pins and assets. Read-only: it finds things, it doesn't change them."
+                "instructions": INSTRUCTIONS
             }))
         }
         "ping" => ok(json!({})),
@@ -120,12 +138,16 @@ pub fn handle(msg: &Value, data: &Path) -> Option<Value> {
 fn tools() -> Value {
     let query = |what: &str| json!({"type": "object", "properties": {"query": {"type": "string", "description": format!("Words to find in {what} (case ignored). Empty lists them all.")}}, "additionalProperties": false});
     let read_only = json!({"readOnlyHint": true, "openWorldHint": false});
+    // They change the app, nothing is lost by them, and doing one twice is the same as once.
+    let changes = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let settings: Vec<&str> = config::CLAUDE_CAN_SET.iter().map(|(k, _)| *k).collect();
+    let takes: String = config::CLAUDE_CAN_SET.iter().map(|(k, what)| format!("\n- {k}: {what}")).collect();
     json!([
         {"name": "list_workspaces", "title": "List throbac's workspaces",
-         "description": "throbac's workspaces: name, folder, profile, open or closed, and their tabs.",
+         "description": "throbac's workspaces: name, id, folder, profile, open or closed, and their tabs with their ids. Marks the tab you run in.",
          "inputSchema": {"type": "object", "additionalProperties": false}, "annotations": read_only},
         {"name": "search_notes", "title": "Find throbac notes",
-         "description": "Find notes written in throbac's sidebar by their title or text. Says which workspace and tab each is in, and where its file is.",
+         "description": "Find notes written in throbac's sidebar by their title or text. Says which workspace and tab each is in, and where its file is. Private notes are only counted.",
          "inputSchema": query("the notes' titles and text"), "annotations": read_only},
         {"name": "search_pins", "title": "Find throbac pins",
          "description": "Find pinned snippets (from chats or terminals) by their text or tab. Says which workspace and tab each came from.",
@@ -136,15 +158,52 @@ fn tools() -> Value {
             "query": {"type": "string", "description": "Words to find in the assets' names, tabs or addresses (case ignored). Empty lists them all."},
             "kind": {"type": "string", "enum": ["image", "file", "link"], "description": "Only this kind."}}, "additionalProperties": false},
          "annotations": read_only},
+        {"name": "get_settings", "title": "Read throbac's settings",
+         "description": "The throbac settings set_setting can change: their values now and what each takes.",
+         "inputSchema": {"type": "object", "additionalProperties": false}, "annotations": read_only},
+        {"name": "set_setting", "title": "Change a throbac setting",
+         "description": format!("Change one throbac setting, when the user asks for it. It applies at once. The settings:{takes}"),
+         "inputSchema": {"type": "object", "properties": {
+            "setting": {"type": "string", "enum": settings},
+            "value": {"type": ["string", "number", "boolean", "array"], "items": {"type": "string"}, "description": "The new value, as the setting takes it."}},
+            "required": ["setting", "value"], "additionalProperties": false},
+         "annotations": changes},
+        {"name": "set_workspace", "title": "Change a throbac workspace",
+         "description": "Change a workspace's profile, or its own auto-continue or sound, when the user asks for it. Give only what should change.",
+         "inputSchema": {"type": "object", "properties": {
+            "workspace": {"type": "string", "description": "Its id (best) or name. Left out: the workspace you run in."},
+            "profile": {"type": "string", "enum": ["standard", "heavy", "research", "tasking"], "description": "standard: normal; heavy: local LLMs, image and video work; research: quieter; tasking: long unattended jobs."},
+            "auto_continue": {"type": "string", "enum": ["on", "off", "follow"], "description": "Continue its tabs after a usage limit resets; follow: as Settings says."},
+            "sound": {"type": "string", "enum": ["follow", "muted", "always"], "description": "follow: as Settings says; always: even when muted there (tasking only)."}},
+            "additionalProperties": false},
+         "annotations": changes},
+        {"name": "switch_workspace", "title": "Show a throbac workspace",
+         "description": "Put another open workspace on screen, when the user asks for it. Refused while they are typing or have a dialog open.",
+         "inputSchema": {"type": "object", "properties": {"workspace": {"type": "string", "description": "Its id (best) or name."}},
+            "required": ["workspace"], "additionalProperties": false},
+         "annotations": changes},
+        {"name": "switch_tab", "title": "Show a throbac tab",
+         "description": "Put another tab on screen (and its workspace), when the user asks for it. Refused while they are typing or have a dialog open.",
+         "inputSchema": {"type": "object", "properties": {"tab": {"type": "string", "description": "Its id (best) or name."}},
+            "required": ["tab"], "additionalProperties": false},
+         "annotations": changes},
     ])
 }
 
 /// A tool's text, or why it failed; None for a tool it doesn't have.
 fn call(name: &str, args: &Value, data: &Path) -> Option<Result<String, String>> {
+    if control::TOOLS.contains(&name) {
+        return Some(control::ask(&control::dir(data), name, args, control::WAIT));
+    }
     let q = args["query"].as_str().unwrap_or_default().trim().to_lowercase();
     let ws = Workspaces::read(data);
     Some(match name {
-        "list_workspaces" => ws.map(|w| w.list()),
+        "list_workspaces" => ws.map(|w| w.list(std::env::var(relay::TAB_ENV).ok().and_then(|t| t.parse().ok()))),
+        "get_settings" => match config::default_path().map(|p| config::Settings::load(&p)) {
+            Some(Ok((s, _))) => Ok(s.for_claude()),
+            Some(Err(e)) => Err(format!("Can't read throbac's settings: {e}")),
+            None => Err("Can't find throbac's settings folder.".into()),
+        },
         "search_notes" => ws.map(|w| notes(data, &w, &q)),
         "search_pins" => ws.map(|w| pins(data, &w, &q)),
         "search_assets" => ws.map(|w| assets(data, &w, &q, args["kind"].as_str())),
@@ -171,7 +230,9 @@ impl Workspaces {
             .map_or_else(|| "(no workspace)".to_owned(), str::to_owned)
     }
 
-    fn list(&self) -> String {
+    /// Every workspace and its tabs; `here`: the tab this Claude runs in.
+    fn list(&self, here: Option<u64>) -> String {
+        let home = modal::home();
         if self.0.is_empty() {
             return "No workspaces yet.".to_owned();
         }
@@ -187,13 +248,19 @@ impl Workspaces {
                 .iter()
                 .map(|t| {
                     let kind = if t["kind"]["type"] == "claude" { "Claude" } else { "shell" };
-                    let name = t["name"].as_str().or(t["title"].as_str()).unwrap_or_default();
-                    format!("{name} ({kind})")
+                    // As the app names it; one this version can't read keeps its title.
+                    let name = serde_json::from_value(t.clone()).map_or_else(
+                        |_| t["name"].as_str().or(t["title"].as_str()).unwrap_or_default().to_owned(),
+                        |t| crate::tab_name(&t, &home),
+                    );
+                    let id = t["id"].as_u64().unwrap_or_default();
+                    format!("{name} ({kind}, id {id}{})", if here == Some(id) { ", you run here" } else { "" })
                 })
                 .collect();
             out.push_str(&format!(
-                "- {} · {} · {profile} profile · {state}\n  tabs: {}\n",
+                "- {} (id {}) · {} · {profile} profile · {state}\n  tabs: {}\n",
                 s("name"),
+                w["id"].as_u64().unwrap_or_default(),
                 s("root"),
                 if tabs.is_empty() { "none".to_owned() } else { tabs.join(", ") }
             ));
@@ -236,11 +303,22 @@ fn notes(data: &Path, ws: &Workspaces, q: &str) -> String {
     let dir = termcode_chat::notes::dir(data);
     let notes: Vec<Note> = sidebar::load(&list(data, "notes.json"));
     let mut out = Vec::new();
+    let mut hidden = Hidden::default();
     for n in notes.iter().rev() {
-        let file: PathBuf = n.path.clone().unwrap_or_else(|| dir.join(format!("{}.md", n.id)));
-        let mut text = String::new();
-        if let Ok(f) = std::fs::File::open(&file) {
-            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(f, NOTE_MAX), &mut text);
+        let file = n.file(&dir);
+        if n.private {
+            hidden.add(ws.name(n.origin.workspace), ["private note", "private notes"]);
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&file).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, NOTE_MAX), &mut bytes));
+        let text = String::from_utf8_lossy(&bytes);
+        if secret(&n.title).or(secret(&text)).is_some() {
+            hidden.add(ws.name(n.origin.workspace), ["note that may hold a secret", "notes that may hold secrets"]);
+            continue;
+        }
+        if out.len() == HITS {
+            continue;
         }
         if !(q.is_empty() || n.title.to_lowercase().contains(q) || text.to_lowercase().contains(q) || n.tab.to_lowercase().contains(q)) {
             continue;
@@ -249,35 +327,51 @@ fn notes(data: &Path, ws: &Workspaces, q: &str) -> String {
         out.push(format!(
             "- \"{title}\" · {} / {}{}\n  file: {}\n  {}",
             ws.name(n.origin.workspace),
-            n.tab,
+            crate::strip_status(&n.tab),
             when(n.time),
             file.display(),
-            snippet(&text, q)
+            match read {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "(file missing)".to_owned(),
+                Err(_) => "(can't be read)".to_owned(),
+                Ok(_) if text.trim().is_empty() => "(empty)".to_owned(),
+                Ok(_) => snippet(&text, q),
+            }
         ));
-        if out.len() == HITS {
-            break;
-        }
     }
-    found(out, "notes", q)
+    found(out, "notes", q) + &hidden.said()
 }
 
 fn pins(data: &Path, ws: &Workspaces, q: &str) -> String {
     let pins: Vec<Pin> = sidebar::load(&list(data, "pins.json"));
-    let out: Vec<String> = pins
+    let mut hidden = Hidden::default();
+    let (secret, open): (Vec<&Pin>, Vec<&Pin>) = pins.iter().rev().partition(|p| secret(&p.text).is_some());
+    secret.iter().for_each(|p| hidden.add(ws.name(p.origin.workspace), ["pin that may hold a secret", "pins that may hold secrets"]));
+    let out: Vec<String> = open
         .iter()
-        .rev()
         .filter(|p| p.matches(q))
         .take(HITS)
-        .map(|p| format!("- {} / {}{}\n  {}", ws.name(p.origin.workspace), p.tab, when(p.time), snippet(&p.text, q)))
+        .map(|p| format!("- {} / {}{}\n  {}", ws.name(p.origin.workspace), crate::strip_status(&p.tab), when(p.time), snippet(&p.text, q)))
         .collect();
-    found(out, "pins", q)
+    found(out, "pins", q) + &hidden.said()
 }
 
 fn assets(data: &Path, ws: &Workspaces, q: &str, kind: Option<&str>) -> String {
     let assets: Vec<Asset> = sidebar::load(&list(data, "assets.json"));
-    let out: Vec<String> = assets
+    let mut hidden = Hidden::default();
+    let (secret, open): (Vec<&Asset>, Vec<&Asset>) = assets.iter().rev().partition(|a| match &a.source {
+        Source::Path(p) => secret_file(p) || secret_file(Path::new(&a.name)),
+        Source::Url(u) => secret_link(u) || secret(&a.name).is_some(),
+        Source::Image(_) => false,
+    });
+    for a in secret {
+        let what = match a.kind {
+            AssetKind::Link => ["link that may hold a token", "links that may hold tokens"],
+            _ => ["file that may hold secrets", "files that may hold secrets"],
+        };
+        hidden.add(ws.name(a.origin.workspace), what);
+    }
+    let out: Vec<String> = open
         .iter()
-        .rev()
         .filter(|a| match kind {
             Some("image") => a.kind == AssetKind::Image,
             Some("file") => a.kind == AssetKind::File,
@@ -294,15 +388,39 @@ fn assets(data: &Path, ws: &Workspaces, q: &str, kind: Option<&str>) -> String {
         })
         .take(HITS)
         .map(|a| {
-            let (kind, at) = match &a.source {
-                Source::Path(p) => ("file", p.display().to_string()),
-                Source::Url(u) => ("link", u.clone()),
-                Source::Image(id) => ("image", format!("throbac's image store, id {id}")),
+            let kind = match a.kind {
+                AssetKind::Image => "image",
+                AssetKind::File => "file",
+                AssetKind::Link => "link",
             };
-            format!("- {} ({kind}) · {} / {}{}\n  {at}", a.name, ws.name(a.origin.workspace), a.tab, when(a.time))
+            let at = match &a.source {
+                Source::Path(p) => p.display().to_string(),
+                Source::Url(u) => u.clone(),
+                Source::Image(id) => format!("throbac's image store, id {id}"),
+            };
+            format!("- {} ({kind}) · {} / {}{}\n  {at}", a.name, ws.name(a.origin.workspace), crate::strip_status(&a.tab), when(a.time))
         })
         .collect();
-    found(out, "assets", q)
+    found(out, "assets", q) + &hidden.said()
+}
+
+/// What an answer leaves out, counted by workspace and what it is (one of them, several).
+#[derive(Default)]
+struct Hidden(std::collections::BTreeMap<(String, [&'static str; 2]), usize>);
+
+impl Hidden {
+    fn add(&mut self, workspace: String, what: [&'static str; 2]) {
+        *self.0.entry((workspace, what)).or_default() += 1;
+    }
+
+    /// The line after an answer, the same whatever was searched for; empty with nothing hidden.
+    fn said(&self) -> String {
+        if self.0.is_empty() {
+            return String::new();
+        }
+        let each: Vec<String> = self.0.iter().map(|((ws, what), n)| format!("{n} {} in {ws}", what[usize::from(*n > 1)])).collect();
+        format!("\n\nNot shown, whether or not they match: {}. Ask the user if you need one; don't look for it on disk.", each.join("; "))
+    }
 }
 
 fn found(rows: Vec<String>, what: &str, q: &str) -> String {
@@ -318,12 +436,16 @@ mod tests {
     use super::*;
 
     fn data() -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/test-tmp/mcp-{}", std::process::id()));
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/test-tmp/mcp-{:?}-{}",
+            std::thread::current().id(),
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(termcode_chat::notes::dir(&d)).unwrap();
         std::fs::write(
             d.join("workspaces.json"),
-            r#"{"workspaces":[{"id":1,"name":"demo-app","root":"/p/demo","profile":"heavy","state":"open","tabs":[{"id":2,"title":"claude","kind":{"type":"claude"}},{"id":3,"title":"bash","name":"logs","kind":{"type":"shell"}}]}]}"#,
+            r#"{"workspaces":[{"id":1,"name":"demo-app","root":"/p/demo","profile":"heavy","state":"open","tabs":[{"id":2,"title":"✳ Fix the feed","cwd":"/p/demo","kind":{"type":"claude","session_id":"s","started":true,"view":"chat"}},{"id":3,"title":"bash","name":"logs","kind":{"type":"shell"}}]}]}"#,
         )
         .unwrap();
         std::fs::write(d.join("notes.json"), r#"[{"id":"n1","title":"Codec plan","tab":"claude","workspace":1,"time":1797300000},{"id":"n2","title":"Shopping","tab":"bash","workspace":1}]"#).unwrap();
@@ -368,12 +490,22 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(names, ["list_workspaces", "search_notes", "search_pins", "search_assets"]);
+        let find = ["list_workspaces", "search_notes", "search_pins", "search_assets", "get_settings"];
+        assert_eq!(names, [&find[..], &control::TOOLS[..]].concat());
+        // Said honestly: the ones that change something aren't marked read-only.
+        let list = rpc(&d, "tools/list", json!({}));
+        for t in list["result"]["tools"].as_array().unwrap() {
+            let read_only = t["annotations"]["readOnlyHint"] == true;
+            assert_eq!(read_only, find.contains(&t["name"].as_str().unwrap()), "{t}");
+            assert_eq!(t["inputSchema"]["additionalProperties"], false, "{t}");
+        }
         assert_eq!(rpc(&d, "tools/call", json!({"name": "nope"}))["error"]["code"], -32602);
 
         let ws = text(&d, "list_workspaces", json!({}));
         assert!(
-            ws.contains("demo-app · /p/demo · heavy profile · open") && ws.contains("logs (shell)") && ws.contains("claude (Claude)"),
+            ws.contains("demo-app (id 1) · /p/demo · heavy profile · open")
+                && ws.contains("logs (shell, id 3)")
+                && ws.contains("Fix the feed (Claude, id 2)"),
             "{ws}"
         );
         let n = text(&d, "search_notes", json!({"query": "FRAME limit"}));
@@ -382,9 +514,72 @@ mod tests {
         assert!(text(&d, "search_pins", json!({"query": "feed"})).contains("demo-app / claude"));
         let a = text(&d, "search_assets", json!({"query": "", "kind": "link"}));
         assert!(a.contains("bytes docs (link)") && !a.contains("shot.png"), "{a}");
+        assert!(text(&d, "search_assets", json!({"kind": "image"})).contains("shot.png (image)"), "a picture's file is still an image");
         // No data yet: a clear error, not a crash.
         let r = rpc(&d.join("none"), "tools/call", json!({"name": "list_workspaces", "arguments": {}}));
         assert_eq!(r["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Private notes and whatever holds a key are counted, never shown, and the count is the same
+    /// for every search: a search can't be used to guess what is in them.
+    #[test]
+    fn secrets_stay_hidden() {
+        let d = data().join("secrets");
+        let notes = termcode_chat::notes::dir(&d);
+        std::fs::create_dir_all(&notes).unwrap();
+        // Made up here, in parts: no scanner should take this file for a leak.
+        let token = format!("figd_{}", "aB3dE6gH9".repeat(4));
+        std::fs::write(d.join("workspaces.json"), r#"{"workspaces":[{"id":1,"name":"demo","root":"/p","tabs":[]}]}"#).unwrap();
+        std::fs::write(
+            d.join("notes.json"),
+            json!([
+                {"id": "a", "title": "Salary", "tab": "✳ Money", "workspace": 1, "private": true},
+                {"id": "b", "title": "Design file", "tab": "t", "workspace": 1},
+                {"id": "c", "title": "", "tab": "◐ Money", "workspace": 1},
+                {"id": "gone", "title": "Old", "tab": "t", "workspace": 1},
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(notes.join("a.md"), "Salary\nninety thousand").unwrap();
+        std::fs::write(notes.join("b.md"), format!("Design file\nkey {token}")).unwrap();
+        std::fs::write(notes.join("c.md"), "\n").unwrap();
+        std::fs::write(d.join("pins.json"), json!([{"text": format!("export KEY={token}"), "tab": "t", "workspace": 1}]).to_string())
+            .unwrap();
+        std::fs::write(
+            d.join("assets.json"),
+            json!([
+                {"path": "/p/.env", "kind": "file", "name": ".env", "workspace": 1},
+                {"path": "/p/plan.md", "kind": "file", "name": "plan.md", "workspace": 1},
+                {"url": "https://x.io/f?token=abc", "kind": "link", "name": "x.io/f", "workspace": 1},
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let hidden = |s: &str| s.split_once("Not shown").map(|(_, h)| h.to_owned()).unwrap();
+        for (tool, words) in [
+            ("search_notes", ["", "ninety", "salary", "figd", "zebra"]),
+            ("search_pins", ["", "export", "figd", "key", "zebra"]),
+            ("search_assets", ["", ".env", "token", "x.io", "zebra"]),
+        ] {
+            let all: Vec<String> = words.iter().map(|q| text(&d, tool, json!({"query": q}))).collect();
+            for (q, s) in words.iter().zip(&all) {
+                assert_eq!(hidden(s), hidden(&all[0]), "{tool} {q}: the same count whatever is asked");
+                for leak in ["Salary", "ninety", "Design file", "figd_", "a.md", "b.md", "/p/.env", "token=abc"] {
+                    // The answer repeats what was searched for ("No notes match …"); that isn't a leak.
+                    assert!(!s.replace(&format!("match \"{q}\""), "").contains(leak), "{tool} {q} shows {leak}: {s}");
+                }
+            }
+        }
+        let n = text(&d, "search_notes", json!({}));
+        assert!(n.contains("1 private note in demo") && n.contains("1 note that may hold a secret in demo"), "{n}");
+        assert!(n.contains("\"(untitled)\" · demo / Money") && n.contains("(empty)") && n.contains("(file missing)"), "{n}");
+        let a = text(&d, "search_assets", json!({}));
+        assert!(
+            a.contains("plan.md (file)") && a.contains("1 file that may hold secrets") && a.contains("1 link that may hold a token"),
+            "{a}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

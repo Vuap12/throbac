@@ -148,6 +148,7 @@ impl Chat {
         // After the scrub (it drops every CLAUDE* name in a nested run): file checkpoints, so
         // rewind can put files back (`rewind_files`).
         cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true");
+        cmd.envs(launch.env.iter().map(|(k, v)| (k, v)));
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let mut err = child.stderr.take().expect("piped stderr");

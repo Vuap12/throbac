@@ -62,6 +62,14 @@ const GUIDE: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     ("Panels", &[("Ctrl+Shift+E", "Workspace panel"), ("Ctrl+Alt+B", "Sidebar"), ("Ctrl+Shift+B", "Side quest"), ("?", "This guide")]),
+    (
+        "Claude and throbac",
+        &[
+            ("The lock on a note", "Private: Claude's throbac tools can't see it (a mark, not encryption)"),
+            ("Ask Claude", "\"Set this workspace to Heavy\", \"mute the sounds\": needs throbac's MCP server"),
+            ("Settings → Claude tabs", "Add or remove throbac's MCP server"),
+        ],
+    ),
 ];
 
 /// The Guide modal (max 88% of the window high), its list scrolling.

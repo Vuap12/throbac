@@ -418,6 +418,8 @@ pub enum Msg {
     /// × asks first; Delete confirms.
     DeleteNote(usize),
     ConfirmDelete(usize),
+    /// Mark it as private, or undo that.
+    NotePrivate(usize),
     CancelDelete,
     NoteScope(Scope),
     NoteSearch(String),
@@ -470,6 +472,8 @@ pub enum Effect {
     OpenNote(usize),
     /// Forget note `i`, deleting throbac's copy (never a project file it was saved to).
     DeleteNote(usize),
+    /// Mark note `i` as private, or undo that.
+    NotePrivate(usize),
     /// `open::run` it, or show Markdown / Peek in the app.
     Open(open::Action),
     /// An image asset clicked: the viewer and annotator (a file's path, or the image store's id),
@@ -775,6 +779,7 @@ impl Sidebar {
                 Effect::None
             }
             Msg::NewNote => Effect::NewNote,
+            Msg::NotePrivate(i) => Effect::NotePrivate(i),
             Msg::OpenNote(i) => {
                 self.deleting = None;
                 Effect::OpenNote(i)
@@ -1335,8 +1340,21 @@ impl Sidebar {
                 .on_press(Msg::OpenNote(i))
                 .style(|_, _| bare(if shape().bars { p().panel } else { Color::TRANSPARENT }));
                 let mut layers = iced::widget::Stack::new().push(face);
-                if self.hover == Some(i) && self.deleting != Some(i) {
-                    let bar = container(container(bar_x(Msg::DeleteNote(i))).style(|_| fill(bar_bg())))
+                // A private note's lock always shows; hovering any note, a lock to click, then ×.
+                let hovered = self.hover == Some(i) && self.deleting != Some(i);
+                if hovered || n.private {
+                    let ic = if n.private { Icon::Locked } else { Icon::Unlocked };
+                    let lock = icons::icon(ic, 13.0, if n.private { p().text } else { p().muted });
+                    let bar = if hovered {
+                        let lock = button(lock).padding([2, 5]).on_press(Msg::NotePrivate(i)).style(|_, s| flat(bar_bg(), s));
+                        let what = if n.private { "Private: hidden from Claude's tools. Click to undo" } else { "Mark as private" };
+                        row![tip(lock, what), bar_x(Msg::DeleteNote(i))].align_y(Alignment::Center)
+                    } else {
+                        // The room × takes on hover, so the lock never moves from under the pointer.
+                        let room = container(label("×").size(13).color(Color::TRANSPARENT)).padding([0, 5]);
+                        row![container(lock).padding([2, 5]), room].align_y(Alignment::Center)
+                    };
+                    let bar = container(container(bar).style(|_| fill(bar_bg())))
                         .align_right(Length::Fill)
                         .align_bottom(Length::Fill)
                         .padding(Padding { bottom: 6.0, ..Padding::ZERO });

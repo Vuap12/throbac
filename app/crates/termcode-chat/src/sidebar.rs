@@ -222,6 +222,8 @@ pub struct Note {
     pub origin: Origin,
     /// After "Save to project…": that file is the note.
     pub path: Option<PathBuf>,
+    /// Marked as private: throbac's MCP server doesn't show it to Claude (a mark, not encryption).
+    pub private: bool,
     pub time: u64,
     pub extra: Extra,
 }
@@ -234,8 +236,10 @@ impl Entry for Note {
             tab: s(v, "tab").unwrap_or_default(),
             origin: Origin::read(v),
             path: s(v, "path").map(PathBuf::from),
+            // Anything but false or nothing hides it (the file can be edited by hand).
+            private: !matches!(v.get("private"), None | Some(Value::Null | Value::Bool(false))),
             time: t(v),
-            extra: extra(v, &["id", "title", "tab", "tab_id", "session_id", "workspace", "path", "time"]),
+            extra: extra(v, &["id", "title", "tab", "tab_id", "session_id", "workspace", "path", "private", "time"]),
         })
     }
     fn to_value(&self) -> Value {
@@ -243,7 +247,7 @@ impl Entry for Note {
         with(
             &self.extra,
             json!({"id": self.id, "title": self.title, "tab": self.tab, "tab_id": o.tab_id, "session_id": o.session_id,
-                   "workspace": o.workspace, "path": self.path, "time": self.time}),
+                   "workspace": o.workspace, "path": self.path, "private": self.private.then_some(true), "time": self.time}),
         )
     }
 }

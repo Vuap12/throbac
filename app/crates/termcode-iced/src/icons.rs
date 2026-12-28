@@ -52,6 +52,9 @@ pub enum Icon {
     Dumbbell,
     Book,
     Bolt,
+    /// A padlock: open (mark as private), closed (private).
+    Unlocked,
+    Locked,
     /// A microphone (voice input), and filled while it records.
     Mic,
     MicOn,
@@ -319,6 +322,13 @@ impl<M> canvas::Program<M> for Draw {
                 });
                 f.fill(&bolt, c);
                 f.stroke(&bolt, Stroke { width: (0.8 * k).max(0.8), ..line });
+            }
+            Icon::Unlocked | Icon::Locked => {
+                poly(f, &[(3.4, 7.2), (12.6, 7.2), (12.6, 14.0), (3.4, 14.0)], true);
+                // The shackle; an open one is off the body on the right.
+                let foot = if self.icon == Icon::Locked { 7.2 } else { 4.6 };
+                poly(f, &[(5.4, 7.2), (5.4, 3.6), (7.0, 2.0), (9.0, 2.0), (10.6, 3.6), (10.6, foot)], false);
+                seg(f, (8.0, 9.8), (8.0, 11.4));
             }
             Icon::Mic | Icon::MicOn => {
                 if self.icon == Icon::MicOn {

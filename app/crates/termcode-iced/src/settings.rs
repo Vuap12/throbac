@@ -956,7 +956,9 @@ fn claude_tabs<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
 fn mcp_row<'a>(ctx: &Ctx<'_>) -> Element<'a, Msg> {
     let mut words = vec![
         "Lets Claude find your workspaces, notes, pins and assets (\"where is my note on…\")".to_owned(),
-        "Read-only: it can't change anything in throbac".to_owned(),
+        "Asked to, it changes some settings, a workspace's profile, or the tab on screen; a notice says so each time".to_owned(),
+        "Never the permission mode, voice, or commands that run by themselves".to_owned(),
+        "Private notes, and what looks like a key or token, stay hidden from it".to_owned(),
         "Claude Code starts it itself (throbac --mcp); nothing listens on the network".to_owned(),
         "Added for all your projects; open Claude tabs see it after they restart".to_owned(),
     ];

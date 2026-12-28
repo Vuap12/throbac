@@ -11,6 +11,7 @@ mod busy;
 mod card;
 mod chat;
 mod claude_update;
+mod control;
 mod crash;
 mod droppos;
 mod filetree;
@@ -1403,6 +1404,8 @@ impl App {
         {
             // Only this chat spawn gets it (not the native fallback below).
             let mut chat_launch = launch.clone();
+            // So throbac's MCP server can tell which tab its Claude runs in ("this workspace").
+            chat_launch.env.push((relay::TAB_ENV.to_owned(), id.to_string()));
             if let Some(at) = at {
                 chat_launch.args.extend(["--resume-session-at".to_owned(), at.to_owned()]);
             }
@@ -1711,18 +1714,27 @@ impl App {
     /// own auto-continue switch overrides the profile's.
     fn set_profile(&mut self, ws: u64, profile: workspace::Profile) -> Task<Message> {
         self.overlay = None;
-        if !self.store.set_profile(ws, profile) {
+        if !self.apply_profile(ws, profile) {
             return Task::none();
         }
-        self.save();
-        self.fit_scrollback(ws);
         let Some(w) = self.store.get(ws) else { return Task::none() };
         // What it sets, one bullet each.
         let body = profile::bullets(profile).iter().map(|b| format!("• {b}")).collect::<Vec<_>>().join("\n");
         let title = format!("{} is {}", w.name, profile.title());
+        self.toasts.push_icon((profile_icon(profile), profile_colour(profile)), title, body)
+    }
+
+    /// `set_profile` without its toast (Claude's MCP request says its own); false when workspace
+    /// `ws` had that profile already.
+    fn apply_profile(&mut self, ws: u64, profile: workspace::Profile) -> bool {
+        if !self.store.set_profile(ws, profile) {
+            return false;
+        }
+        self.save();
+        self.fit_scrollback(ws);
         self.sync_awake();
         self.hush_alert();
-        self.toasts.push_icon((profile_icon(profile), profile_colour(profile)), title, body)
+        true
     }
 
     /// Workspace `ws`'s running shells (and its tabs' split shells) keep its profile's scrollback.
@@ -2946,7 +2958,15 @@ fn close_annotator(app: &mut App) {
     match annot_close(app.confirm == Some(Confirm::DiscardMarks), app.annot.as_ref().is_some_and(|a| a.unsaved())) {
         AnnotClose::CancelConfirm => app.confirm = None,
         AnnotClose::Ask => app.confirm = Some(Confirm::DiscardMarks),
-        AnnotClose::Close => app.annot = None,
+        AnnotClose::Close => drop_annotator(app),
+    }
+}
+
+/// Closes the annotator, and its "discard these marks?" question with it.
+fn drop_annotator(app: &mut App) {
+    app.annot = None;
+    if app.confirm == Some(Confirm::DiscardMarks) {
+        app.confirm = None;
     }
 }
 
@@ -3226,7 +3246,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.probe_usage(false);
                 app.read_plan_display();
             }
-            let heard = Task::batch([heard, app.auto_continue(), claude_update::tick(app), crash::tick(app)]);
+            let heard = Task::batch([heard, app.auto_continue(), claude_update::tick(app), crash::tick(app), control::tick(app)]);
             app.upd_wait = app.upd_wait.saturating_sub(1);
             let check = if app.upd_wait == 0 { app.check_updates() } else { Task::none() };
             return Task::batch([app.refresh_here(), check, heard, memory]);
@@ -4382,7 +4402,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.toasts.set(
                     MCP_NUDGE,
                     "Let Claude find your notes",
-                    "• Add throbac's MCP server to Claude Code\n• Claude can then find your workspaces, notes, pins and assets\n• Read-only: it can't change anything in throbac",
+                    "• Add throbac's MCP server to Claude Code\n• Claude can then find your workspaces, notes, pins and assets\n• Ask it to change some settings, a profile, or the tab on screen: you see a notice each time",
                     false,
                     None,
                     Some(("Add to Claude Code…".into(), Message::McpNudgeAdd)),
@@ -4691,6 +4711,10 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                     && a.path == source
                 {
                     a.mark_kept(marks);
+                    // Asked meanwhile whether to throw them away: they're saved now.
+                    if !a.unsaved() && app.confirm == Some(Confirm::DiscardMarks) {
+                        app.confirm = None;
+                    }
                 }
             }
             match r {
@@ -4729,7 +4753,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
                 if let Some(t) = annotate::message_text(&format!("Image #{}", k + 1), &format!("Image #{}", k + 2), &lines) {
                     s.append_input(&t);
                 }
-                app.annot = None;
+                drop_annotator(app);
                 show_tab(app, tab);
                 let (title, body) = if marks {
                     (
@@ -4754,7 +4778,7 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             let (paths, text) =
                 annotate::native_pastes(marked.as_ref().map(|m| m.path.as_path()), &original.path, &lines, term.bracketed_paste());
             term.paste(&paths);
-            app.annot = None;
+            drop_annotator(app);
             show_tab(app, tab);
             let body = if marked.is_some() {
                 "The marked copy and the original (as their paths: Claude shows them as images) and a line per mark are in Claude's input. Enter sends it."
@@ -5722,8 +5746,8 @@ fn subscription(app: &App) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
-    // The annotator's tool keys, when no note field took them.
-    let annot_keys = if app.annot.is_some() {
+    // The annotator's tool keys, when no note field took them (and not behind its question).
+    let annot_keys = if app.annot.is_some() && app.confirm != Some(Confirm::DiscardMarks) {
         iced::event::listen_with(|event, status, _| match event {
             Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modified_key, modifiers, .. })
                 if status == iced::event::Status::Ignored =>
@@ -5787,6 +5811,8 @@ fn subscription(app: &App) -> Subscription<Message> {
             Subscription::none()
         },
         iced::event::listen_with(|event, status, id| match event {
+            // Only noted (control.rs won't switch tabs under someone typing), then handled below.
+            Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) if control::key_pressed() => None,
             Event::Window(window::Event::Opened { size, .. }) => Some(Message::Opened(id, size)),
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
@@ -6811,6 +6837,10 @@ fn side_effect(app: &mut App, e: sidebar::Effect) -> Task<Message> {
         Effect::NewNote => new_note(app),
         Effect::OpenNote(i) => open_note(app, i),
         Effect::DeleteNote(i) => delete_note(app, i),
+        Effect::NotePrivate(i) => match app.store.notes.get(i).and_then(|v| v["id"].as_str()).map(str::to_owned) {
+            Some(id) => flip_private(app, &id),
+            None => Task::none(),
+        },
         Effect::ReopenPin(i) => reopen_pin(app, i),
         // Url / Folder / Reveal: open::run (it spawns, returns at once). View / Peek: the
         // markdown panel or the peek.
@@ -8246,7 +8276,7 @@ fn confirm_dialog(app: &App, c: Confirm) -> Element<'_, Message> {
         Confirm::McpAdd => {
             let exe = mcp::exe().map_or_else(|| "throbac".to_owned(), |e| e.display().to_string());
             let body = format!(
-                "• Claude can then find your workspaces, notes, pins and assets, in every project\n• Read-only: it can't change anything in throbac\n• Open Claude tabs see it after they restart\n• Remove it in Settings → Claude tabs any time\n\nThis runs:\nclaude mcp add --scope user {} -- {exe} {}",
+                "• Claude can then find your workspaces, notes, pins and assets, in every project\n• It can change some settings, a workspace's profile, and the tab on screen: a notice says so each time\n• Private notes, and what looks like a key or token, stay hidden from it\n• Open Claude tabs see it after they restart\n• Remove it in Settings → Claude tabs any time\n\nThis runs:\nclaude mcp add --scope user {} -- {exe} {}",
                 mcp::NAME,
                 mcp::FLAG
             );
@@ -10075,7 +10105,8 @@ fn panels_ctx(app: &App) -> panels::Ctx {
         || app.profile_dialog.is_some()
         || app.settings.is_some()
         || app.md.as_ref().is_some_and(panels::MdPanel::asking);
-    panels::Ctx { scale: app.os_scale * app.zoom, keys: !dialog, editor: app.config.editor }
+    let private = app.md.as_ref().and_then(|p| p.note_id()).is_some_and(|id| note_private(app, id));
+    panels::Ctx { scale: app.os_scale * app.zoom, keys: !dialog, editor: app.config.editor, private }
 }
 
 /// Opens a text file in the viewer, or a peek (what `open::Action::View` / `Peek` hand back).
@@ -10173,6 +10204,22 @@ fn delete_note(app: &mut App, i: usize) -> Task<Message> {
     Task::none()
 }
 
+/// Marks note `id` as private, or not any more: throbac's MCP server then keeps it from Claude.
+fn flip_private(app: &mut App, id: &str) -> Task<Message> {
+    let private = !note_private(app, id);
+    let saved = note_field(app, id, "private", private.into());
+    if !private {
+        return saved;
+    }
+    let body = "• Claude can't see it with throbac's tools\n• It's a mark, not encryption: the file stays readable on this PC";
+    Task::batch([saved, app.toasts.push_icon((icons::Icon::Locked, p().text), "Marked as private", body)])
+}
+
+fn note_private(app: &App, id: &str) -> bool {
+    use termcode_chat::sidebar::{Entry, Note};
+    app.store.notes.iter().filter_map(Note::from_value).any(|n| n.id == id && n.private)
+}
+
 /// Carries out what a panel asked for (`md`: it came from the markdown panel).
 fn panels_effect(app: &mut App, e: panels::Effect, md: bool) -> Task<Message> {
     use panels::Effect;
@@ -10196,6 +10243,7 @@ fn panels_effect(app: &mut App, e: panels::Effect, md: bool) -> Task<Message> {
         Effect::FocusEditor => iced::widget::operation::focus(panels::EDITOR_ID),
         Effect::FocusName => iced::widget::operation::focus(panels::NAME_ID),
         Effect::NoteTitle { id, title } => note_field(app, &id, "title", title.into()),
+        Effect::NotePrivate { id } => flip_private(app, &id),
         Effect::NoteMoved { id, path } => note_field(app, &id, "path", path.to_string_lossy().into_owned().into()),
     }
 }

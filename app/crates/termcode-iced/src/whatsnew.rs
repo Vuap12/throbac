@@ -305,6 +305,7 @@ fn named_icon(name: &str) -> Option<(crate::icons::Icon, Color)> {
         "page" => (Icon::Page, p().text),
         "drop" => (Icon::Drop, p().text),
         "mic" => (Icon::Mic, p().text),
+        "lock" => (Icon::Locked, p().text),
         _ => return None,
     })
 }
@@ -536,6 +537,8 @@ mod tests {
         assert_eq!(
             demos,
             [
+                ("settings-claude", "Claude can change things in throbac when you ask"),
+                ("notes", "Private notes"),
                 ("tab-strip", "Sleep a tab, or keep it awake"),
                 ("workspace-panel", "Move a tab into another workspace"),
                 ("settings-profiles", "Workspace profiles reworked"),

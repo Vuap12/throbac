@@ -243,6 +243,31 @@ pub const GUARD_SPIKE_SECS: [u32; 4] = [10, 30, 60, 120];
 pub const CONTINUE_PROMPT: &str =
     "The usage limit has reset. Continue the work you were doing when it stopped you. If that work was already finished, reply only: idle";
 
+/// The settings Claude can read and change through throbac's MCP server, by their config.toml
+/// names, and what each takes. The rest stay the user's: the permission mode, voice, the memory
+/// guard's switch, and text or programs that run by themselves (the auto-continue prompt, the
+/// status line, the editor, sound files).
+pub const CLAUDE_CAN_SET: [(&str, &str); 18] = [
+    ("theme", "the app's colours: throbac (black and white), claude-light, claude-dark, or system"),
+    ("zoom", "the whole window's zoom: a percent from 50 to 200, or auto"),
+    ("clock", "clock times: 24h or 12h"),
+    ("sound", "the sound when Claude needs the user: chime, ping, knock or bell"),
+    ("interval", "seconds between repeats of that sound: 1 to 3600"),
+    ("max", "seconds until it stops repeating: 1 to 3600"),
+    ("mute", "no sounds at all: true or false"),
+    ("done_chime", "a chime when a reply finishes in a tab the user isn't looking at: true or false"),
+    ("events", "what raises the sound: a list of permission, question, plan"),
+    ("desktop_notifications", "the system's notifications: true or false"),
+    ("keep_awake", "hold off the PC's automatic sleep while throbac runs: true or false"),
+    ("auto_continue", "continue tabs a usage limit stopped, once it resets: true or false"),
+    ("sleep_after", "minutes before an idle Chat tab sleeps to free memory: 0 (never) to 1440"),
+    ("guard_throbac", "warn when throbac uses more than this percent of the RAM: 1 to 95"),
+    ("guard_tab_limit", "warn when a Standard workspace's tab uses more than this percent of the RAM: 1 to 95"),
+    ("guard_free", "warn when less than this percent of the RAM is free: 1 to 50"),
+    ("guard_spike_gb", "warn when memory use grows by more than this many GB at once: 1 to 256"),
+    ("guard_spike_seconds", "how many seconds \"at once\" is: 2 to 3600"),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// `sounds.tone` is None when `sound = "custom"`; the file is then `sound_file`.
@@ -582,6 +607,54 @@ impl Settings {
         (c, errs)
     }
 
+    /// `CLAUDE_CAN_SET`'s settings as they are, one line each: `name = value: what it is`.
+    pub fn for_claude(&self) -> String {
+        let toml = self.to_toml();
+        let value = |key: &str| toml.lines().filter_map(|l| l.split_once(" = ")).find(|(k, _)| *k == key).map_or("", |(_, v)| v);
+        CLAUDE_CAN_SET.iter().map(|(key, what)| format!("- {key} = {}: {what}\n", value(key))).collect()
+    }
+
+    /// These settings with `key` (one of `CLAUDE_CAN_SET`) set to `value`, checked as config.toml
+    /// is; `Err` says what it takes.
+    pub fn with_change(&self, key: &str, value: &serde_json::Value) -> Result<Settings, String> {
+        use serde_json::Value;
+        let Some((_, what)) = CLAUDE_CAN_SET.iter().find(|(k, _)| *k == key) else {
+            let names: Vec<&str> = CLAUDE_CAN_SET.iter().map(|(k, _)| *k).collect();
+            return Err(format!("{key:?} isn't a setting these tools change. They change: {}.", names.join(", ")));
+        };
+        let wrong = || format!("{key} doesn't take {value}. {key}: {what}.");
+        // Words only: a quote or a new line in one could write another setting's line.
+        let word = |s: &str| (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| format!("\"{s}\""));
+        let text = match value {
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+            // "true" and "30", sent as text.
+            Value::String(s) if s.parse::<bool>().is_ok() || s.parse::<u32>().is_ok() => Some(s.clone()),
+            Value::String(s) => word(s),
+            Value::Array(list) => {
+                list.iter().map(|v| v.as_str().and_then(word)).collect::<Option<Vec<_>>>().map(|l| format!("[{}]", l.join(", ")))
+            }
+            _ => None,
+        }
+        .ok_or_else(wrong)?;
+        // A sound file is the user's to pick, and an hour is as long as an alert's times make sense.
+        let long = ["interval", "max"].contains(&key) && text.parse::<u64>().is_ok_and(|n| n > 3600);
+        if long || (key == "sound" && text == "\"custom\"") {
+            return Err(wrong());
+        }
+        let mut toml: String =
+            self.to_toml().lines().filter(|l| l.split_once(" = ").is_none_or(|(k, _)| k != key)).fold(String::new(), |mut all, l| {
+                all.push_str(l);
+                all.push('\n');
+                all
+            });
+        toml.push_str(&format!("{key} = {text}\n"));
+        match Settings::parse(&toml) {
+            (c, errs) if errs.is_empty() => Ok(c),
+            _ => Err(wrong()),
+        }
+    }
+
     /// The settings in `path`, or the defaults when it doesn't exist; with the parse errors.
     pub fn load(path: &Path) -> std::io::Result<(Settings, Vec<String>)> {
         match std::fs::read_to_string(path) {
@@ -685,6 +758,42 @@ mod tests {
         let on = Settings { claude_auto_restart: true, ..Settings::default() };
         assert_eq!(Settings::parse(&on.to_toml()), (on.clone(), vec![]));
         assert_eq!(Settings::parse("claude_auto_restart = sometimes").1, ["line 1: claude_auto_restart must be true or false"]);
+    }
+
+    /// What Claude can change: checked as the file is, one setting at a time, nothing else moved.
+    #[test]
+    fn claude_changes_one_setting() {
+        use serde_json::json;
+        let c = Settings { sound_file: Some("/snd/ding.wav".into()), start_mode: StartMode::Plan, zoom: Some(110), ..Settings::default() };
+        let set = |k: &str, v| c.with_change(k, &v);
+        assert_eq!(set("theme", json!("claude-dark")).unwrap(), Settings { theme: Appearance::ClaudeDark, ..c.clone() });
+        assert_eq!(set("zoom", json!("auto")).unwrap(), Settings { zoom: None, ..c.clone() });
+        assert_eq!(set("sleep_after", json!("30")).unwrap().sleep_after, Some(30), "a number sent as text");
+        assert!(!set("keep_awake", json!(false)).unwrap().keep_awake);
+        assert_eq!(set("events", json!(["plan"])).unwrap().sounds.events, [Event::Plan]);
+        // From a sound file to a tone (the file's line stays, and must not win).
+        let mut custom = c.clone();
+        custom.sounds.tone = None;
+        assert_eq!(custom.with_change("sound", &json!("bell")).unwrap().sounds.tone, Some(Tone::Bell));
+        for (k, v) in [
+            ("zoom", json!(400)),
+            ("theme", json!("sepia")),
+            ("mute", json!("maybe")),
+            ("max", json!(u64::MAX)),
+            ("interval", json!(0)),
+            ("sound", json!("custom")),
+            ("events", json!(["plan", 3])),
+            ("theme", json!("throbac\"\ndefault_mode = \"auto")),
+            ("theme", json!(null)),
+        ] {
+            assert!(set(k, v.clone()).is_err(), "{k} = {v}");
+        }
+        for k in ["default_mode", "voice", "continue_prompt", "editor", "native_status_line", "sound_file", "memory_guard", "mcp_nudge"] {
+            assert!(set(k, json!("true")).unwrap_err().contains("isn't a setting"), "{k}");
+        }
+        // Every one of them is in config.toml under that name.
+        assert!(c.for_claude().lines().all(|l| !l.contains(" = :")), "{}", c.for_claude());
+        assert!(c.for_claude().contains("- zoom = 110: ") && !c.for_claude().contains("ding.wav"));
     }
 
     /// The MCP note: on by default, also in an older config.toml; "Don't ask again" round-trips.
