@@ -328,7 +328,7 @@ struct App {
     wake_set: Option<i64>,
     /// Usage limits when no Chat-view tab has them (Native tabs only): a hidden machine-mode
     /// Claude asked once (`usage_probe`, no model call, no session saved), its answer and when.
-usage_probe: Option<(machine::Chat, std::time::Instant, u64)>,
+    usage_probe: Option<(machine::Chat, std::time::Instant, u64)>,
     /// When the last hidden usage probe was started, answered or not: a probe that never
     /// answers must not be retried on every tick (`usage_probe_due`).
     usage_probe_tried: Option<std::time::Instant>,
